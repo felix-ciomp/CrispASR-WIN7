@@ -91,7 +91,7 @@ jobs:
                exit 1 ;;
           esac
 
-  # ── Windows x86_64 shared libs + headers (CPU baseline) ──────────────────────
+   # ── Windows x86_64 shared libs + headers (CPU baseline) ──────────────────────
   # Windows tarball includes BOTH the runtime DLLs (under bin/) and the MSVC
   # import .lib files (under src/Release/ — this matches what
   # crispasr-sys/build.rs::try_existing_build looks for on Windows). Consumers
@@ -957,6 +957,7 @@ jobs:
           files: release/crispasr-windows-x86_64-vulkan.zip
           fail_on_unmatched_files: true
 
+  
 
   # ── Publish (safety net) ──────────────────────────────────────────────────────
   # Each build job now uploads its artifact directly to the release via
@@ -968,7 +969,7 @@ jobs:
   # to transient permission issues). softprops won't clobber files that
   # already exist on the release.
   publish:
-    needs: [validate-version,   build-libs-windows-x86_64, build-libs-windows-x86_64-vulkan, build-libs-windows-x86_64-cuda, build-libs-windows-x86_64-cpu-legacy, build-windows-cpu, build-windows-cpu-legacy, build-windows-cuda, build-windows-cuda13, build-windows-vulkan]
+    needs: [validate-version, build-libs-windows-x86_64, build-libs-windows-x86_64-vulkan, build-libs-windows-x86_64-cuda, build-libs-windows-x86_64-cpu-legacy, build-windows-cpu, build-windows-cpu-legacy, build-windows-cuda, build-windows-cuda13, build-windows-vulkan]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
