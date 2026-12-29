@@ -10,6 +10,7 @@ endif()
 ```
 2. 修改httplib.h，注释掉_WIN32_WINNT 定义，替换三个WIN7上不兼容的函数
 ``` 
+#注释掉的_WIN32_WINT预处理
 /*
  * comment out for win7 compatibility
 #ifdef _WIN32
@@ -19,7 +20,7 @@ endif()
 #endif
 #endif
 */
-
+#替换掉的三个函数
     1. CreateFile2(name, access, share, disposition, CREATESTRUCT*)
         -> CreateFileW(name, access, share, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL)
     2. CreateFileMappingFromApp(hFile, NULL, protect, size, NULL)
