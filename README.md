@@ -1,4 +1,23 @@
-# CrispASR
+# CrispASR-Win7
+
+针对Win7系统应用需求进行若干修改。
+1. 修改CMakelist.txt 增加_WIN32_WINNT定义。
+```
+if (WIN32)
+    add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
+    add_compile_definitions(_WIN32_WINNT=0x0601 )
+endif()
+```
+2. 修改httplib.h，替换三个WIN7上不兼容的函数
+``` 
+    1. CreateFile2(name, access, share, disposition, CREATESTRUCT*)
+        -> CreateFileW(name, access, share, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL)
+    2. CreateFileMappingFromApp(hFile, NULL, protect, size, NULL)
+        -> CreateFileMapping(hFile, NULL, protect, 0, static_cast<DWORD>(size), NULL)
+    3. MapViewOfFileFromApp(hMapping, access, 0, 0)
+        -> MapViewOfFile(hMapping, access, 0, 0, 0)
+```
+
 
 **One C++ binary, 154 backends — 73 of them TTS engines — plus multilingual text translation, zero Python dependencies.**
 
