@@ -191,6 +191,7 @@ add_compile_definitions(GGML_MAX_NAME=128)
 # (src, tests, examples) get them on Windows.
 if (WIN32)
     add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
+    add_compile_definitions(_WIN32_WINNT=0x0601 )
 endif()
 
 # Large generated tables (e.g. src/core/pinyin_g2p.cpp, #294) overflow MSVC's
