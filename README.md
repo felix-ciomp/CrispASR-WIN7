@@ -8,8 +8,18 @@ if (WIN32)
     add_compile_definitions(_WIN32_WINNT=0x0601 )
 endif()
 ```
-2. 修改httplib.h，替换三个WIN7上不兼容的函数
+2. 修改httplib.h，注释掉_WIN32_WINNT 定义，替换三个WIN7上不兼容的函数
 ``` 
+/*
+ * comment out for win7 compatibility
+#ifdef _WIN32
+#if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
+#error                                                                         \
+    "cpp-httplib doesn't support Windows 8 or lower. Please use Windows 10 or later."
+#endif
+#endif
+*/
+
     1. CreateFile2(name, access, share, disposition, CREATESTRUCT*)
         -> CreateFileW(name, access, share, NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL)
     2. CreateFileMappingFromApp(hFile, NULL, protect, size, NULL)
