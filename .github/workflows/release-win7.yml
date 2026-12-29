@@ -1,0 +1,1022 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Tag to build + release (e.g. v0.4.5). LEAVE EMPTY for a dry run:
+          everything builds and uploads as workflow artifacts, and nothing is
+          published. Every attach step below is guarded on this, because the
+          packaging (bundled libs, RUNPATH) is only observable in the staged
+          artifact — CrispEmbed shipped three broken releases before it could
+          be inspected without publishing one.
+        required: false
+        default: ''
+        type: string
+      only:
+        description: >-
+          Rebuild ONLY this job and re-upload just its asset
+          (e.g. build-libs-macos-arm64; build-macos-cli selects both CLI
+          architectures). Empty = the whole release.
+          The publish step attaches whatever was produced, so the other
+          assets on the release are left untouched.
+        required: false
+        default: ''
+        type: string
+      cuda12_probe_arch:
+        description: >-
+          Dry-run diagnostic only: override the Windows CUDA 12 CLI/library
+          architecture list to shorten a package probe. Empty keeps the release matrix.
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.only || 'all' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  validate-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+      # A dry run (empty tag, dispatched from a branch) has no tag to match, so
+      # this compared VERSION against a branch name and failed every time —
+      # which made the run red and the one job you dispatched it for unreadable
+      # among the noise. There is nothing to verify when nothing is published.
+      - name: Verify VERSION matches tag
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag_version="${{ inputs.tag || github.ref_name }}"
+          tag_version="${tag_version#v}"
+          file_version="$(tr -d '[:space:]' < VERSION)"
+          echo "Tag: $tag_version  VERSION file: $file_version"
+          if [ "$tag_version" != "$file_version" ]; then
+            echo "::error::VERSION file ($file_version) does not match tag ($tag_version)"
+            exit 1
+          fi
+
+  # Releases must ship the current glint encoder: fail if the in-tree
+  # glint/ sync marker is behind github.com/CrispStrobe/glint main.
+  # Fix: run the "Sync glint" workflow (or tools/sync-glint.sh) and
+  # re-tag.
+  validate-glint-fresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+      - name: Verify in-tree glint matches upstream main
+        run: |
+          synced="$(sed -n 's/.*Synced at upstream commit: `\([0-9a-f]*\)`.*/\1/p' glint/README.md)"
+          upstream="$(git ls-remote https://github.com/CrispStrobe/glint refs/heads/main | cut -f1)"
+          echo "in-tree: $synced  upstream main: $upstream"
+          if [ -z "$synced" ] || [ -z "$upstream" ]; then
+            echo "::error::could not read glint sync marker or upstream HEAD"
+            exit 1
+          fi
+          case "$upstream" in
+            "$synced"*) echo "glint is current" ;;
+            *) echo "::error::in-tree glint ($synced) is behind upstream main ($upstream); run the 'Sync glint' workflow and re-tag"
+               exit 1 ;;
+          esac
+
+  # ── Windows x86_64 shared libs + headers (CPU baseline) ──────────────────────
+  # Windows tarball includes BOTH the runtime DLLs (under bin/) and the MSVC
+  # import .lib files (under src/Release/ — this matches what
+  # crispasr-sys/build.rs::try_existing_build looks for on Windows). Consumers
+  # extract the tarball, set CRISPASR_SYS_LIB_DIR, and link against the .lib
+  # at build time while loading the .dll at runtime.
+  build-libs-windows-x86_64:
+    if: ${{ !inputs.only || inputs.only == 'build-libs-windows-x86_64' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Build (shared libs, CPU)
+        run: |
+          cmake -S . -B build-libs `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DCRISPASR_BUILD_TESTS=OFF `
+            -DCRISPASR_BUILD_EXAMPLES=OFF `
+            -DCRISPASR_BUILD_SERVER=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build-libs --config Release -j $env:NUMBER_OF_PROCESSORS --target crispasr-lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $OUT = "release\libcrispasr-windows-x86_64"
+          New-Item -ItemType Directory -Force "$OUT\bin","$OUT\src\Release","$OUT\ggml\src\Release","$OUT\ggml\bin","$OUT\include","$OUT\ggml\include" | Out-Null
+          # Runtime DLLs (loaded at runtime, must be on PATH or alongside the EXE)
+          Get-ChildItem build-libs\bin\Release\*.dll -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\bin\"
+          Get-ChildItem build-libs\bin\Release\ggml*.dll -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\bin\"
+          # Import libs (.lib — what the linker uses; mirrors the layout
+          # crispasr-sys/build.rs probes for: <dir>/src/Release/*.lib)
+          Get-ChildItem build-libs\src\Release\*.lib -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\src\Release\"
+          Get-ChildItem build-libs\ggml\src\Release\*.lib -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\src\Release\"
+          # Headers
+          Copy-Item include\crispasr.h,include\crispasr_session.h "$OUT\include\"
+          Get-ChildItem ggml\include\*.h -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\include\"
+          Copy-Item LICENSE "$OUT\"
+          Copy-Item THIRD_PARTY_NOTICES.txt "$OUT\"
+          # Tar.gz (Windows 10+ ships tar; downstream tooling already
+          # expects .tar.gz to mirror the macos-arm64 / linux artifacts).
+          cd release
+          tar -czf libcrispasr-windows-x86_64.tar.gz libcrispasr-windows-x86_64
+          Get-Item libcrispasr-windows-x86_64.tar.gz | Format-List Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcrispasr-windows-x86_64
+          path: release/libcrispasr-windows-x86_64.tar.gz
+
+      - name: Attach libcrispasr-windows-x86_64.tar.gz to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/libcrispasr-windows-x86_64.tar.gz
+          fail_on_unmatched_files: true
+
+  # ── Windows x86_64 shared libs + headers (Vulkan) ────────────────────────────
+  # Same layout as build-libs-windows-x86_64 but with GGML_VULKAN=ON so the
+  # produced ggml-vulkan.dll/.lib are bundled. Downstream consumers that
+  # need GPU-accelerated FFI on Windows (Flutter desktop, Rust crispasr-sys
+  # with --features=vulkan, etc.) point CRISPASR_SYS_LIB_DIR here.
+  build-libs-windows-x86_64-vulkan:
+    if: ${{ !inputs.only || inputs.only == 'build-libs-windows-x86_64-vulkan' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ver = & .\scripts\fetch-vulkan-sdk.ps1
+          Start-Process -FilePath .\vulkan_sdk.exe -ArgumentList "--accept-licenses","--default-answer","--confirm-command","install" -Wait
+          $sdk = "C:\VulkanSDK\$ver"
+          echo "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build (shared libs, Vulkan)
+        shell: cmd
+        run: |
+          for /f "tokens=*" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build-libs ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DCRISPASR_BUILD_TESTS=OFF ^
+            -DCRISPASR_BUILD_EXAMPLES=OFF ^
+            -DCRISPASR_BUILD_SERVER=OFF ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DGGML_CUDA=OFF ^
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build-libs --config Release -j %NUMBER_OF_PROCESSORS% --target crispasr-lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $OUT = "release\libcrispasr-windows-x86_64-vulkan"
+          New-Item -ItemType Directory -Force "$OUT\bin","$OUT\src\Release","$OUT\ggml\src\Release","$OUT\ggml\bin","$OUT\include","$OUT\ggml\include" | Out-Null
+          # Runtime DLLs — Vulkan build keeps things in build-libs\bin\
+          # (Ninja flat layout) rather than build-libs\bin\Release.
+          $BIN_DIRS = @("build-libs\bin\Release","build-libs\bin")
+          foreach ($d in $BIN_DIRS) {
+            if (Test-Path $d) {
+              Get-ChildItem "$d\*.dll" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\bin\"
+              Get-ChildItem "$d\ggml*.dll" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\ggml\bin\"
+            }
+          }
+          # Import libs
+          $LIB_DIRS = @("build-libs\src\Release","build-libs\src")
+          foreach ($d in $LIB_DIRS) {
+            if (Test-Path $d) {
+              Get-ChildItem "$d\*.lib" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\src\Release\"
+            }
+          }
+          $GGML_LIB_DIRS = @("build-libs\ggml\src\Release","build-libs\ggml\src")
+          foreach ($d in $GGML_LIB_DIRS) {
+            if (Test-Path $d) {
+              Get-ChildItem "$d\*.lib" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\ggml\src\Release\"
+            }
+          }
+          # Headers
+          Copy-Item include\crispasr.h,include\crispasr_session.h "$OUT\include\"
+          Get-ChildItem ggml\include\*.h -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\include\"
+          Copy-Item LICENSE "$OUT\"
+          Copy-Item THIRD_PARTY_NOTICES.txt "$OUT\"
+          cd release
+          tar -czf libcrispasr-windows-x86_64-vulkan.tar.gz libcrispasr-windows-x86_64-vulkan
+          Get-Item libcrispasr-windows-x86_64-vulkan.tar.gz | Format-List Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcrispasr-windows-x86_64-vulkan
+          path: release/libcrispasr-windows-x86_64-vulkan.tar.gz
+
+      - name: Attach libcrispasr-windows-x86_64-vulkan.tar.gz to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/libcrispasr-windows-x86_64-vulkan.tar.gz
+          fail_on_unmatched_files: true
+
+ 
+  # ── Windows x86_64 shared libs + headers (CUDA) ──────────────────────────────
+  # Matching CUDA 12.8 (Blackwell) and CUDA 12.6 legacy matrix. Unlike Linux,
+  # we bundle the CUDA runtime DLLs (cudart / cublas / cublasLt) so the
+  # tarball is self-contained for downstream Windows consumers — matches
+  # the existing build-windows-cuda EXE bundle's pattern.
+  build-libs-windows-x86_64-cuda:
+    if: ${{ !inputs.only || inputs.only == 'build-libs-windows-x86_64-cuda' }}
+    # Pin to windows-2022 — CUDA 12.8 doesn't support VS 2026 (MSVC 14.51).
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - toolkit: '12.8.0'
+            flavor: cuda
+            arch: '60-real;61-real;70-real;75-real;80-real;86-real;89-real;90-real;90-virtual;120-real;120-virtual'
+          - toolkit: '12.6.3'
+            flavor: cuda126
+            arch: '60-real;61-real;70-real;75-real;80-real;86-real;89-real;90-real;90-virtual'
+    env:
+      CUDA_VERSION: ${{ matrix.toolkit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Install CUDA Toolkit ${{ matrix.toolkit }}
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: ${{ matrix.toolkit }}
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "nvtx", "cuda_profiler_api", "visual_studio_integration"]'
+
+      - name: Build (shared libs, CUDA)
+        shell: cmd
+        run: |
+          for /f "tokens=*" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build-libs -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DCRISPASR_BUILD_TESTS=OFF ^
+            -DCRISPASR_BUILD_EXAMPLES=OFF ^
+            -DCRISPASR_BUILD_SERVER=OFF ^
+            -DGGML_CUDA=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="${{ (inputs.tag == '' && inputs.cuda12_probe_arch) || matrix.arch }}" ^
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build-libs --config Release -j %NUMBER_OF_PROCESSORS% --target crispasr-lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $OUT = "release\libcrispasr-windows-x86_64-${{ matrix.flavor }}"
+          New-Item -ItemType Directory -Force "$OUT\bin","$OUT\src\Release","$OUT\ggml\src\Release","$OUT\ggml\bin","$OUT\include","$OUT\ggml\include" | Out-Null
+          # Ninja flat layout: dlls in build-libs\bin, libs in build-libs\src
+          $BIN_DIRS = @("build-libs\bin\Release","build-libs\bin")
+          foreach ($d in $BIN_DIRS) {
+            if (Test-Path $d) {
+              Get-ChildItem "$d\*.dll" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\bin\"
+              Get-ChildItem "$d\ggml*.dll" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\ggml\bin\"
+            }
+          }
+          $LIB_DIRS = @("build-libs\src\Release","build-libs\src")
+          foreach ($d in $LIB_DIRS) {
+            if (Test-Path $d) {
+              Get-ChildItem "$d\*.lib" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\src\Release\"
+            }
+          }
+          $GGML_LIB_DIRS = @("build-libs\ggml\src\Release","build-libs\ggml\src")
+          foreach ($d in $GGML_LIB_DIRS) {
+            if (Test-Path $d) {
+              Get-ChildItem "$d\*.lib" -ErrorAction SilentlyContinue |
+                Copy-Item -Destination "$OUT\ggml\src\Release\"
+            }
+          }
+          Copy-Item include\crispasr.h,include\crispasr_session.h "$OUT\include\"
+          Get-ChildItem ggml\include\*.h -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\include\"
+          Copy-Item LICENSE "$OUT\"
+          Copy-Item THIRD_PARTY_NOTICES.txt "$OUT\"
+
+          # Split archive first, before the CUDA runtime DLLs go in — #342.
+          # This is the largest asset in the release, so it is the one where a
+          # slow connection hurts most. The CUDA runtime changes far less often
+          # than we cut releases, so re-downloading it every time is waste.
+          $SPLIT = "release\libcrispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda"
+          Copy-Item $OUT $SPLIT -Recurse
+          @'
+          This archive intentionally excludes the CUDA runtime DLLs.
+          For a self-contained install, use libcrispasr-windows-x86_64-${{ matrix.flavor }}.tar.gz.
+          For an incremental install, extract the matching ${{ matrix.flavor }}-runtime.zip
+          into bin\: cudart64_*.dll, cublas64_*.dll, and cublasLt64_*.dll.
+
+          They are published once per release alongside
+          crispasr-windows-x86_64-${{ matrix.flavor }}-runtime-sha256.txt, and are the same files
+          the CLI package uses - both are built against CUDA ${{ matrix.toolkit }}, so one copy
+          serves both. Verify with that manifest before reusing an older download.
+          '@ | Set-Content "$SPLIT\README-CUDA.txt"
+
+          # CUDA runtime DLLs — bundled so the tarball is self-contained
+          # on Windows hosts that haven't added CUDA bin to PATH.
+          Copy-Item "$env:CUDA_PATH\bin\cudart64_*.dll"   "$OUT\bin\" -ErrorAction SilentlyContinue
+          Copy-Item "$env:CUDA_PATH\bin\cublas64_*.dll"   "$OUT\bin\" -ErrorAction SilentlyContinue
+          Copy-Item "$env:CUDA_PATH\bin\cublasLt64_*.dll" "$OUT\bin\" -ErrorAction SilentlyContinue
+
+          # -ErrorAction SilentlyContinue above means a wrong CUDA_PATH would
+          # produce a silently CPU-only "cuda" package. Fail loudly instead.
+          $bundled = @(Get-ChildItem "$OUT\bin\cudart64_*.dll","$OUT\bin\cublas64_*.dll","$OUT\bin\cublasLt64_*.dll" -ErrorAction SilentlyContinue)
+          if ($bundled.Count -ne 3) {
+            throw "Expected exactly three CUDA runtime DLLs (cudart, cublas, cublasLt) in $OUT\bin, found $($bundled.Count)"
+          }
+          if (Get-ChildItem "$SPLIT\bin\cudart64_*.dll","$SPLIT\bin\cublas64_*.dll","$SPLIT\bin\cublasLt64_*.dll" -ErrorAction SilentlyContinue) {
+            throw "The split archive must not contain CUDA runtime DLLs"
+          }
+
+          # Match the CLI CPU floor; do not ship the hosted runner's native ISA.
+          $cache = Get-Content build-libs\CMakeCache.txt -Raw
+          foreach ($setting in @('GGML_NATIVE:BOOL=OFF', 'GGML_AVX2:BOOL=ON', 'GGML_AVX512:BOOL=OFF')) {
+            if ($cache -notmatch ('(?m)^' + [regex]::Escape($setting) + '\r?$')) {
+              throw "Unexpected packaged CPU floor: missing $setting"
+            }
+          }
+          Write-Host 'WIN_CUDA_LIB_CPU_FLOOR_OK native=off avx2=on avx512=off'
+
+          # Exercise the C ABI from the staged DLL directory with toolkit/build
+          # directories removed from PATH. The runner has no NVIDIA driver.
+          $library = @(Get-ChildItem "$OUT\bin\*crispasr*.dll")
+          if ($library.Count -ne 1) { throw "Expected one CrispASR library DLL, found $($library.Count)" }
+          $signature = '[System.Runtime.InteropServices.DllImport("' + $library[0].FullName.Replace('\', '\\') + '", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl)] public static extern System.IntPtr whisper_version();'
+          $savedPath = $env:PATH
+          try {
+            $env:PATH = (Resolve-Path "$OUT\bin").Path + ";$env:SystemRoot\System32;$env:SystemRoot"
+            Add-Type -MemberDefinition $signature -Name LibraryVersionProbe -Namespace CrispASR
+            $version = [System.Runtime.InteropServices.Marshal]::PtrToStringAnsi([CrispASR.LibraryVersionProbe]::whisper_version())
+            $expected = (Get-Content VERSION -Raw).Trim()
+            if ($version -ne $expected) { throw "C ABI version $version differs from $expected" }
+            Write-Host "WIN_CUDA_LIB_C_ABI_OK whisper_version=$version"
+          } finally {
+            $env:PATH = $savedPath
+          }
+
+          cd release
+          tar -czf libcrispasr-windows-x86_64-${{ matrix.flavor }}.tar.gz libcrispasr-windows-x86_64-${{ matrix.flavor }}
+          tar -czf libcrispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.tar.gz libcrispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda
+          Get-Item libcrispasr-windows-x86_64-${{ matrix.flavor }}.tar.gz,libcrispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.tar.gz | Format-List Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcrispasr-windows-x86_64-${{ matrix.flavor }}
+          path: release/libcrispasr-windows-x86_64-${{ matrix.flavor }}.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcrispasr-windows-x86_64-${{ matrix.flavor }}-split
+          path: release/libcrispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.tar.gz
+
+      - name: Attach libcrispasr-windows-x86_64-${{ matrix.flavor }}.tar.gz to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            release/libcrispasr-windows-x86_64-${{ matrix.flavor }}.tar.gz
+            release/libcrispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.tar.gz
+          fail_on_unmatched_files: true
+
+  # ── Windows x86_64 shared libs + headers (generic CPU legacy) ────────────────
+  # Generic x86-64/SSE2 floor for Westmere-era workstations and newer. Keep the
+  # full optional-ISA set controlled by CRISPASR_PORTABLE_CPU: GGML_NATIVE=OFF
+  # alone silently defaults AVX/BMI2 and is not portable (#261/#302).
+  build-libs-windows-x86_64-cpu-legacy:
+    if: ${{ !inputs.only || inputs.only == 'build-libs-windows-x86_64-cpu-legacy' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Build (shared libs, generic CPU legacy)
+        run: |
+          cmake -S . -B build-libs `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DCRISPASR_BUILD_TESTS=OFF `
+            -DCRISPASR_BUILD_EXAMPLES=OFF `
+            -DCRISPASR_BUILD_SERVER=OFF `
+            -DCRISPASR_PORTABLE_CPU=ON `
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build-libs --config Release -j $env:NUMBER_OF_PROCESSORS --target crispasr-lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $OUT = "release\libcrispasr-windows-x86_64-cpu-legacy"
+          New-Item -ItemType Directory -Force "$OUT\bin","$OUT\src\Release","$OUT\ggml\src\Release","$OUT\ggml\bin","$OUT\include","$OUT\ggml\include" | Out-Null
+          Get-ChildItem build-libs\bin\Release\*.dll -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\bin\"
+          Get-ChildItem build-libs\bin\Release\ggml*.dll -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\bin\"
+          Get-ChildItem build-libs\src\Release\*.lib -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\src\Release\"
+          Get-ChildItem build-libs\ggml\src\Release\*.lib -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\src\Release\"
+          Copy-Item include\crispasr.h,include\crispasr_session.h "$OUT\include\"
+          Get-ChildItem ggml\include\*.h -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "$OUT\ggml\include\"
+          Copy-Item LICENSE "$OUT\"
+          Copy-Item THIRD_PARTY_NOTICES.txt "$OUT\"
+          cd release
+          tar -czf libcrispasr-windows-x86_64-cpu-legacy.tar.gz libcrispasr-windows-x86_64-cpu-legacy
+          Get-Item libcrispasr-windows-x86_64-cpu-legacy.tar.gz | Format-List Name,Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcrispasr-windows-x86_64-cpu-legacy
+          path: release/libcrispasr-windows-x86_64-cpu-legacy.tar.gz
+
+      - name: Attach libcrispasr-windows-x86_64-cpu-legacy.tar.gz to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/libcrispasr-windows-x86_64-cpu-legacy.tar.gz
+          fail_on_unmatched_files: true
+
+  # ── Windows CPU (AVX2 — Haswell/2013+ baseline) ──────────────────────────────
+  build-windows-cpu:
+    if: ${{ !inputs.only || inputs.only == 'build-windows-cpu' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      # #296: OpenBLAS makes mel-band-roformer --separate ~26x faster (SGEMM).
+      # Non-fatal: if this fails, the CMake below silently falls back to the
+      # (slow but correct) scalar path — the build never breaks over BLAS.
+      - name: Install OpenBLAS (vcpkg)
+        continue-on-error: true
+        run: vcpkg install openblas:x64-windows
+
+      - name: Build
+        run: |
+          cmake -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON `
+            -DCRISPASR_OPUS_FETCH=ON `
+            -DCMAKE_PREFIX_PATH="$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows"
+          cmake --build build --config Release --target crispasr-cli crispasr-quantize -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-cpu
+          Copy-Item build\bin\Release\crispasr.exe release\crispasr-windows-x86_64-cpu\
+          Copy-Item build\bin\Release\crispasr-quantize.exe release\crispasr-windows-x86_64-cpu\
+          # #296: bundle the OpenBLAS runtime DLLs (and any transitive deps vcpkg
+          # installed) next to the exe so the fast SGEMM path loads on any machine.
+          Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination release\crispasr-windows-x86_64-cpu\
+          Copy-Item LICENSE release\crispasr-windows-x86_64-cpu\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-cpu\
+          # #296: the vcpkg step is continue-on-error, so a failure there would
+          # otherwise ship a silently-scalar binary on a green run — which is
+          # exactly what the reporter is waiting on. Fail loudly instead.
+          if (-not (Test-Path release\crispasr-windows-x86_64-cpu\openblas.dll)) {
+            Write-Output "::error::openblas.dll missing from the Windows CPU package - the vcpkg install step failed and --separate would fall back to the scalar path (#296)"
+            exit 1
+          }
+          Compress-Archive -Path release\crispasr-windows-x86_64-cpu -DestinationPath release\crispasr-windows-x86_64-cpu.zip -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-cpu
+          path: release/crispasr-windows-x86_64-cpu.zip
+
+      - name: Attach crispasr-windows-x86_64-cpu.zip to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/crispasr-windows-x86_64-cpu.zip
+          fail_on_unmatched_files: true
+
+  # ── Windows CPU legacy (generic x86-64/SSE2) ────────────────────────────────
+  # For Westmere-era workstations and newer. The old "SSE4.2" job actually set
+  # GGML_AVX=ON and left BMI2 to ggml's default, so it could still SIGILL on the
+  # machines its name promised to support (#261/#302).
+  build-windows-cpu-legacy:
+    if: ${{ !inputs.only || inputs.only == 'build-windows-cpu-legacy' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Build
+        run: |
+          cmake -S . -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=OFF `
+            -DCRISPASR_PORTABLE_CPU=ON `
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build --config Release --target crispasr-cli crispasr-quantize -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-cpu-legacy
+          Copy-Item build\bin\Release\crispasr.exe release\crispasr-windows-x86_64-cpu-legacy\
+          Copy-Item build\bin\Release\crispasr-quantize.exe release\crispasr-windows-x86_64-cpu-legacy\
+          Copy-Item LICENSE release\crispasr-windows-x86_64-cpu-legacy\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-cpu-legacy\
+          Compress-Archive -Path release\crispasr-windows-x86_64-cpu-legacy -DestinationPath release\crispasr-windows-x86_64-cpu-legacy.zip -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-cpu-legacy
+          path: release/crispasr-windows-x86_64-cpu-legacy.zip
+
+      - name: Attach crispasr-windows-x86_64-cpu-legacy.zip to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/crispasr-windows-x86_64-cpu-legacy.zip
+          fail_on_unmatched_files: true
+
+  # ── Windows CUDA (dynamic, driverless CPU fallback) ──────────────────────────
+  build-windows-cuda:
+    if: ${{ !inputs.only || inputs.only == 'build-windows-cuda' }}
+    # Pin to windows-2022 — CUDA 12.8 doesn't support VS 2026 (MSVC 14.51).
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - toolkit: '12.8.0'
+            flavor: cuda
+            arch: '60-real;61-real;70-real;75-real;80-real;86-real;89-real;90-real;90-virtual;120-real;120-virtual'
+          - toolkit: '12.6.3'
+            flavor: cuda126
+            arch: '60-real;61-real;70-real;75-real;80-real;86-real;89-real;90-real;90-virtual'
+    env:
+      CUDA_VERSION: ${{ matrix.toolkit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      # #483: keep CUDA 12.8/Blackwell and add a coherent CUDA 12.6.3
+      # legacy package. CLI, shared libraries and bundled runtime use the same
+      # toolkit matrix. Never replace a 12.8 runtime with 12.6 DLLs by hand.
+      - name: Install CUDA Toolkit ${{ matrix.toolkit }}
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: ${{ matrix.toolkit }}
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "nvtx", "cuda_profiler_api", "visual_studio_integration"]'
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "tokens=*" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_CUDA=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="${{ (inputs.tag == '' && inputs.cuda12_probe_arch) || matrix.arch }}" ^
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build --target crispasr-cli crispasr-quantize -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package (complete and split CUDA assets)
+        shell: pwsh
+        run: |
+          $full = "release\crispasr-windows-x86_64-${{ matrix.flavor }}"
+          $split = "release\crispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda"
+          $runtime = "release\cuda-runtime"
+          New-Item -ItemType Directory -Force $full, $split, $runtime | Out-Null
+
+          # Keep the complete archive as the one-click/self-contained install.
+          Copy-Item build\bin\crispasr.exe          $full\
+          Copy-Item build\bin\crispasr-quantize.exe $full\
+          $appDlls = Get-ChildItem build\bin\*.dll | Where-Object { $_.Name -notlike 'Catch2*' }
+          $appDlls | Copy-Item -Destination $full\
+
+          $cudaDlls = @(
+            Get-ChildItem "$env:CUDA_PATH\bin\cudart64_*.dll"
+            Get-ChildItem "$env:CUDA_PATH\bin\cublas64_*.dll"
+            Get-ChildItem "$env:CUDA_PATH\bin\cublasLt64_*.dll"
+          )
+          if ($cudaDlls.Count -ne 3) {
+            throw "Expected exactly three CUDA runtime DLLs (cudart, cublas, cublasLt), found $($cudaDlls.Count)"
+          }
+          $cudaDlls | Copy-Item -Destination $full
+          $cudaDlls | Copy-Item -Destination $runtime
+
+          # cudaRuntimeGetVersion does not require a GPU. Verify the actual
+          # packaged DLL rather than only the compile-time diagnostics.
+          $runtimeDll = ($cudaDlls | Where-Object Name -like 'cudart64_*').FullName
+          $signature = '[DllImport("' + $runtimeDll.Replace('\', '\\') + '")] public static extern int cudaRuntimeGetVersion(out int version);'
+          Add-Type -MemberDefinition $signature -Name CudaRuntimeProbe -Namespace CrispASR
+          $runtimeVersion = 0
+          $status = [CrispASR.CudaRuntimeProbe]::cudaRuntimeGetVersion([ref]$runtimeVersion)
+          $parts = $env:CUDA_VERSION.Split('.')
+          $expectedVersion = [int]$parts[0] * 1000 + [int]$parts[1] * 10
+          if ($status -ne 0 -or $runtimeVersion -ne $expectedVersion) {
+            throw "Packaged runtime mismatch: status=$status version=$runtimeVersion expected=$expectedVersion"
+          }
+          Write-Host "WIN_CUDA_RUNTIME_MATCH_OK toolkit=$env:CUDA_VERSION runtime=$runtimeVersion"
+          # CUDA 12.6 and 12.8 DLL basenames overlap. Publish the legacy runtime
+          # as a distinctly named archive so release uploads cannot overwrite
+          # the existing CUDA 12.8 standalone DLL assets.
+          Compress-Archive -Path "$runtime\*.dll" -DestinationPath release\${{ matrix.flavor }}-runtime.zip
+
+          Copy-Item LICENSE $full\
+          Copy-Item THIRD_PARTY_NOTICES.txt $full\
+          Compress-Archive -Path $full -DestinationPath release\crispasr-windows-x86_64-${{ matrix.flavor }}.zip -CompressionLevel Optimal
+
+          # The split archive contains the executable and CrispASR DLLs, but
+          # deliberately omits the three CUDA runtime DLLs below. Users can
+          # install these beside the executable, or use the complete archive.
+          Copy-Item build\bin\crispasr.exe          $split\
+          Copy-Item build\bin\crispasr-quantize.exe $split\
+          $appDlls | Where-Object {
+            $_.Name -notmatch '^(cudart|cublas|cublasLt)64_.*\.dll$'
+          } | Copy-Item -Destination $split\
+          @'
+          This archive intentionally excludes the CUDA runtime DLLs.
+          For a self-contained install, use crispasr-windows-x86_64-${{ matrix.flavor }}.zip.
+          For an incremental install, extract the matching ${{ matrix.flavor }}-runtime.zip
+          into this directory: cudart64_*.dll, cublas64_*.dll, and cublasLt64_*.dll.
+          '@ | Set-Content $split\README-CUDA.txt
+          Copy-Item LICENSE $split\
+          Copy-Item THIRD_PARTY_NOTICES.txt $split\
+          Compress-Archive -Path $split -DestinationPath release\crispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.zip -CompressionLevel Optimal
+
+          $hashLines = $cudaDlls | ForEach-Object {
+            $hash = (Get-FileHash (Join-Path $runtime $_.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $hashLines | Set-Content release\crispasr-windows-x86_64-${{ matrix.flavor }}-runtime-sha256.txt
+
+          # The hosted runner has no NVIDIA driver. This simultaneously proves
+          # that nvcuda.dll is delay-loaded (the process reaches main) and that
+          # both user-facing diagnostic surfaces identify the CUDA 12 build.
+          function Invoke-CrispProbe([string]$argument, [string]$stem) {
+            $stdout = Join-Path $env:RUNNER_TEMP "$stem.stdout.txt"
+            $stderr = Join-Path $env:RUNNER_TEMP "$stem.stderr.txt"
+            $probe = Start-Process -FilePath "$full\crispasr.exe" -ArgumentList $argument `
+              -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+            $output = (Get-Content -Raw $stdout) + (Get-Content -Raw $stderr)
+            Write-Host $output
+            if ($probe.ExitCode -ne 0) { throw "$argument exited $($probe.ExitCode)" }
+            return $output
+          }
+          $expectedToolkit = "$($parts[0]).$($parts[1])"
+          $toolkitPattern = 'cuda toolkit\s*:\s*' + [regex]::Escape($expectedToolkit) + '\b'
+          $version = Invoke-CrispProbe '--version' 'crispasr-cuda12-version'
+          if ($version -notmatch $toolkitPattern -or
+              $version -notmatch 'cuda runtime ABI\s*:\s*12\b') {
+            throw 'Packaged CUDA 12 --version does not identify its toolkit/runtime ABI'
+          }
+          $diagnostics = Invoke-CrispProbe '--diagnostics' 'crispasr-cuda12-diagnostics'
+          if ($diagnostics -notmatch $toolkitPattern -or
+              $diagnostics -notmatch 'cuda runtime ABI\s*:\s*12\b') {
+            throw 'Packaged CUDA 12 --diagnostics does not identify its toolkit/runtime ABI'
+          }
+          Write-Host 'WIN_CUDA12_REPORT_OK — driverless --version and --diagnostics identify CUDA 12'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-${{ matrix.flavor }}
+          path: release/crispasr-windows-x86_64-${{ matrix.flavor }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-${{ matrix.flavor }}-split
+          path: |
+            release/crispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.zip
+            release/${{ matrix.flavor }}-runtime.zip
+            release/cuda-runtime/*.dll
+            release/crispasr-windows-x86_64-${{ matrix.flavor }}-runtime-sha256.txt
+
+      - name: Attach crispasr-windows-x86_64-${{ matrix.flavor }}.zip to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            release/crispasr-windows-x86_64-${{ matrix.flavor }}.zip
+            release/crispasr-windows-x86_64-${{ matrix.flavor }}-non-cuda.zip
+            release/${{ matrix.flavor }}-runtime.zip
+            ${{ matrix.flavor == 'cuda' && 'release/cuda-runtime/*.dll' || '' }}
+            release/crispasr-windows-x86_64-${{ matrix.flavor }}-runtime-sha256.txt
+          fail_on_unmatched_files: true
+
+  # ── Windows CUDA 13 (dynamic, driverless CPU fallback) ───────────────────────
+  # #400: CUDA-13-native companion to build-windows-cuda above. CUDA 13 ships
+  # cudart64_13.dll / cublas64_13.dll / cublasLt64_13.dll — NOT ABI-compatible
+  # with the *_12 runtime — so users on a CUDA-13-era driver/toolkit get a
+  # package whose bundled runtime matches their stack instead of carrying a
+  # parallel CUDA 12 runtime. Floors at sm_75: CUDA 13 REMOVED offline codegen
+  # for Maxwell/Pascal/Volta (sm_50-70), so Pascal (GTX 10xx/P100) and Volta
+  # (V100) users must take crispasr-windows-x86_64-cuda.zip above. The arch
+  # list is kept in lockstep with build-linux-x86_64-cuda13. The build+package
+  # recipe (and CPU fallback of the packaged exe on a GPU-less host) is proven
+  # by .github/workflows/win-cuda13-verify.yml — keep the two in lockstep.
+  build-windows-cuda13:
+    if: ${{ !inputs.only || inputs.only == 'build-windows-cuda13' }}
+    # Pin to windows-2022 — CUDA 13.0 supports VS 2022 (MSVC 14.3x/14.4x),
+    # not the newer MSVC on windows-latest.
+    runs-on: windows-2022
+    env:
+      CUDA_VERSION: "13.0.0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Install CUDA Toolkit 13.0.0
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: '13.0.0'
+          method: 'network'
+          # "crt" and "nvvm" are NEW in the CUDA 13 Windows installer: crt/host_config.h
+          # and cicc.exe moved out of the nvcc component into their own sub-packages;
+          # without them every nvcc compile dies (C1083 on cuda_runtime.h / cicc not found).
+          sub-packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "nvtx", "cuda_profiler_api", "visual_studio_integration"]'
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "tokens=*" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_CUDA=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;90-real;90-virtual;120a-real;120-virtual" ^
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build --target crispasr-cli crispasr-quantize -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package (complete and split CUDA 13 assets)
+        shell: pwsh
+        run: |
+          $full = "release\crispasr-windows-x86_64-cuda13"
+          $split = "release\crispasr-windows-x86_64-cuda13-non-cuda"
+          $runtime = "release\cuda13-runtime"
+          New-Item -ItemType Directory -Force $full, $split, $runtime | Out-Null
+
+          # Keep the complete archive as the one-click/self-contained install.
+          Copy-Item build\bin\crispasr.exe          $full\
+          Copy-Item build\bin\crispasr-quantize.exe $full\
+          $appDlls = Get-ChildItem build\bin\*.dll | Where-Object { $_.Name -notlike 'Catch2*' }
+          $appDlls | Copy-Item -Destination $full\
+
+          # CUDA 13.0 moved the Windows runtime DLLs from bin\ to bin\x64\ —
+          # search recursively so either layout works, dedupe by file name.
+          $cudaDlls = @('cudart64_*.dll', 'cublas64_*.dll', 'cublasLt64_*.dll') |
+            ForEach-Object { Get-ChildItem "$env:CUDA_PATH\bin" -Recurse -Filter $_ } |
+            Group-Object Name | ForEach-Object { $_.Group[0] }
+          if ($cudaDlls.Count -ne 3) {
+            throw "Expected exactly three CUDA runtime DLLs (cudart, cublas, cublasLt), found $($cudaDlls.Count)"
+          }
+          $notMajor13 = @($cudaDlls | Where-Object { $_.Name -notmatch '64_13\.dll$' })
+          if ($notMajor13.Count -ne 0) {
+            throw "CUDA 13 job picked up non-13 runtime DLLs: $($notMajor13.Name -join ', ')"
+          }
+          $cudaDlls | Copy-Item -Destination $full
+          $cudaDlls | Copy-Item -Destination $runtime
+
+          Copy-Item LICENSE $full\
+          Copy-Item THIRD_PARTY_NOTICES.txt $full\
+          Compress-Archive -Path $full -DestinationPath release\crispasr-windows-x86_64-cuda13.zip -CompressionLevel Optimal
+
+          # The split archive contains the executable and CrispASR DLLs, but
+          # deliberately omits the three CUDA runtime DLLs below. Users can
+          # install these beside the executable, or use the complete archive.
+          Copy-Item build\bin\crispasr.exe          $split\
+          Copy-Item build\bin\crispasr-quantize.exe $split\
+          $appDlls | Where-Object {
+            $_.Name -notmatch '^(cudart|cublas|cublasLt)64_.*\.dll$'
+          } | Copy-Item -Destination $split\
+          @'
+          This archive intentionally excludes the CUDA 13 runtime DLLs.
+          For a self-contained install, use crispasr-windows-x86_64-cuda13.zip.
+          For an incremental install, copy the three separate CUDA 13 *64_13.dll
+          release assets into this directory: cudart64_13.dll, cublas64_13.dll,
+          and cublasLt64_13.dll. The *_12 DLLs from the CUDA 12 package do NOT
+          work with this build.
+          '@ | Set-Content $split\README-CUDA.txt
+          Copy-Item LICENSE $split\
+          Copy-Item THIRD_PARTY_NOTICES.txt $split\
+          Compress-Archive -Path $split -DestinationPath release\crispasr-windows-x86_64-cuda13-non-cuda.zip -CompressionLevel Optimal
+
+          $version = (& "$full\crispasr.exe" --version 2>&1) -join "`n"
+          Write-Host $version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch 'cuda toolkit\s*:\s*13\.' -or
+              $version -notmatch 'cuda runtime ABI\s*:\s*13\b') {
+            throw 'Packaged CUDA 13 executable does not identify its CUDA 13 toolkit/runtime ABI'
+          }
+
+          $hashLines = $cudaDlls | ForEach-Object {
+            $hash = (Get-FileHash (Join-Path $runtime $_.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $hashLines | Set-Content release\crispasr-windows-x86_64-cuda13-runtime-sha256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-cuda13
+          path: release/crispasr-windows-x86_64-cuda13.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-cuda13-split
+          path: |
+            release/crispasr-windows-x86_64-cuda13-non-cuda.zip
+            release/cuda13-runtime/*.dll
+            release/crispasr-windows-x86_64-cuda13-runtime-sha256.txt
+
+      - name: Attach crispasr-windows-x86_64-cuda13.zip to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            release/crispasr-windows-x86_64-cuda13.zip
+            release/crispasr-windows-x86_64-cuda13-non-cuda.zip
+            release/cuda13-runtime/*.dll
+            release/crispasr-windows-x86_64-cuda13-runtime-sha256.txt
+          fail_on_unmatched_files: true
+
+  # ── Windows Vulkan (dynamic, works on NVIDIA/AMD/Intel with a Vulkan driver) ─
+  build-windows-vulkan:
+    if: ${{ !inputs.only || inputs.only == 'build-windows-vulkan' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ver = & .\scripts\fetch-vulkan-sdk.ps1
+          Start-Process -FilePath .\vulkan_sdk.exe -ArgumentList "--accept-licenses","--default-answer","--confirm-command","install" -Wait
+          $sdk = "C:\VulkanSDK\$ver"
+          echo "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "tokens=*" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DGGML_CUDA=OFF ^
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build --target crispasr-cli crispasr-quantize -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package (binary + DLLs)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-vulkan | Out-Null
+          Copy-Item build\bin\crispasr.exe          release\crispasr-windows-x86_64-vulkan\
+          Copy-Item build\bin\crispasr-quantize.exe release\crispasr-windows-x86_64-vulkan\
+          Get-ChildItem build\bin\*.dll | Where-Object { $_.Name -notlike 'Catch2*' } |
+            Copy-Item -Destination release\crispasr-windows-x86_64-vulkan\
+          Copy-Item LICENSE release\crispasr-windows-x86_64-vulkan\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-vulkan\
+          Compress-Archive -Path release\crispasr-windows-x86_64-vulkan -DestinationPath release\crispasr-windows-x86_64-vulkan.zip -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-vulkan
+          path: release/crispasr-windows-x86_64-vulkan.zip
+
+      - name: Attach crispasr-windows-x86_64-vulkan.zip to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/crispasr-windows-x86_64-vulkan.zip
+          fail_on_unmatched_files: true
+
+
+  # ── Publish (safety net) ──────────────────────────────────────────────────────
+  # Each build job now uploads its artifact directly to the release via
+  # softprops/action-gh-release as soon as it finishes — binaries appear
+  # incrementally rather than waiting for all 21 jobs to complete.
+  #
+  # This publish job is a safety-net fallback: it downloads all artifacts
+  # and re-uploads any that the per-job steps might have missed (e.g. due
+  # to transient permission issues). softprops won't clobber files that
+  # already exist on the release.
+  publish:
+    needs: [validate-version, build-linux, build-linux-cpu-legacy, build-linux-x86_64-avx512, build-linux-x86_64-cuda, build-linux-x86_64-cuda13, build-linux-x86_64-hip, build-linux-arm64, build-python-linux, build-python-linux-arm64, build-macos, build-macos-x86_64, build-libs-macos-arm64, build-libs-linux-x86_64, build-libs-linux-x86_64-avx512, build-libs-linux-x86_64-hip, build-libs-linux-arm64, build-libs-linux-arm64-cuda, build-libs-linux-x86_64-cuda, build-libs-linux-x86_64-vulkan, build-libs-windows-x86_64, build-libs-windows-x86_64-vulkan, build-libs-windows-x86_64-cuda, build-libs-windows-x86_64-cpu-legacy, build-windows-cpu, build-windows-cpu-legacy, build-windows-cuda, build-windows-cuda13, build-windows-vulkan, build-android-arm64]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: false
+
+      - name: List downloaded artifacts (diagnostic)
+        run: find artifacts -maxdepth 3 -type f | sort
+
+      - name: Create GitHub Release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          # Glob ** picks up whatever build jobs actually produced. If a
+          # job failed and didn't upload its artifact, that file is just
+          # absent from the upload set — fail_on_unmatched_files: true
+          # makes the action tolerant.
+          files: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+          fail_on_unmatched_files: false
+          generate_release_notes: false
+
+      - name: Set release notes body
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          NOTES="RELEASE_NOTES_${TAG}.md"
+          # Hard-fail rather than skip. `if [ -f ]` meant a tag cut without its
+          # notes file published GitHub's auto-generated commit list as the
+          # release body and reported success — the one step whose whole job is
+          # the human-facing text, silently doing nothing. Old tags are
+          # unaffected: a re-run checks out that tag's own tree, which carries
+          # its own notes file even after main stops keeping the older ones.
+          if [ ! -f "$NOTES" ]; then
+            echo "::error::$NOTES is missing at $TAG. Write it, or attach the body by hand:"
+            echo "::error::  gh release edit $TAG --notes-file <file>"
+            exit 1
+          fi
+          gh release edit "$TAG" --notes-file "$NOTES"
