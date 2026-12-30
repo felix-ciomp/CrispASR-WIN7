@@ -101,6 +101,13 @@ jobs:
           submodules: recursive
           ref: ${{ inputs.tag || github.sha }}
 
+      - name: Diagnose
+        run: |
+            echo "github.ref=${{ github.ref }}"
+            echo "github.sha=${{ github.sha }}"
+            git rev-parse HEAD
+            git log -1 --oneline
+            
       # #296: OpenBLAS makes mel-band-roformer --separate ~26x faster (SGEMM).
       # Non-fatal: if this fails, the CMake below silently falls back to the
       # (slow but correct) scalar path — the build never breaks over BLAS.
