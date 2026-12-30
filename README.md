@@ -28,7 +28,20 @@ endif()
     3. MapViewOfFileFromApp(hMapping, access, 0, 0)
         -> MapViewOfFile(hMapping, access, 0, 0, 0)
 ```
+## 编译方法
+用github的的workflow编译完的程序始终有createfile2函数调用，在win7下会报错。
+如果 不放心下载二进制的程序 可以自行编译。下载w64devkit安装，代码里有需要连网更新的代码，还需要下载git命令行。
 
+```命令行
+git clone --recursive https://github.com/felixwang-cc/CrispASR-WIN7/
+cd CrispASR-WIN7
+# if you already cloned without --recursive:
+#   git submodule update --init --recursive
+
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+```
+编译其它版本可以参考workflow中的命令。
 
 **One C++ binary, 154 backends — 73 of them TTS engines — plus multilingual text translation, zero Python dependencies.**
 
