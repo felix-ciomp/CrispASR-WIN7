@@ -231,7 +231,7 @@ document (issue #228).
 | Flag | Meaning |
 |---|---|
 | `--vad` | Enable Silero VAD. Auto-downloads Silero v6.3 `ggml-silero-v6.3.0.bin` (~885 KB) to `~/.cache/crispasr/` on first use. `-vm silero-v6.2` selects the previous default |
-| `-vm FNAME`, `--vad-model FNAME` | Override the VAD model: a path, or one of `auto`, `silero`, `silero-v6.3`, `silero-v6.2`, `firered`, `marblenet`, `euphon`, `silero+euphon`, `webrtc`, `whisper-vad` (default: auto) |
+| `-vm FNAME`, `--vad-model FNAME` | Override the VAD model: a path, or one of `auto`, `silero`, `silero-v6.3`, `silero-v6.2`, `firered`, `marblenet`, `euphon`, `silero+euphon`, `webrtc`, `whisper-vad` (default: auto). If the model cannot be used, the audio is cut into fixed chunks with a warning; `--strict-pipeline` makes it an error |
 | `-vt F` | VAD threshold (default 0.5) |
 | `-vspd N` | VAD min speech duration (ms, default 250) |
 | `-vsd N` | VAD min silence duration (ms, default 100) |
@@ -877,6 +877,13 @@ Notes:
   backends that lack native timestamps.
 - `qwen3-forced-aligner` is more sensitive to leading silence;
   `--vad` is strongly recommended with it.
+- Qwen3 timestamps have an 80 ms resolution. A single zero-duration word
+  separated from its neighbours keeps a positive interval of at most 80 ms,
+  capped at the next word or the clip's existing final-cell limit (clip end
+  plus 80 ms). This interval represents quantization uncertainty, not a
+  separately measured duration. Touching ties still coalesce; long collapsed
+  runs and all-zero alignments are still rejected. The same handling applies
+  to standalone alignment, server responses and the alignment C ABI.
 - Parakeet remains the better choice when timestamp quality is the
   top priority and you don't want to pay for a second forward pass.
 
