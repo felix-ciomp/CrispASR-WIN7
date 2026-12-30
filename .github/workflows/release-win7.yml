@@ -172,6 +172,13 @@ jobs:
           submodules: recursive
           ref: ${{ inputs.tag || github.sha }}
 
+      - name: Diagnose
+        run: |
+            echo "github.ref=${{ github.ref }}"
+            echo "github.sha=${{ github.sha }}"
+            git rev-parse HEAD
+            git log -1 --oneline
+            
       - name: Build
         run: |
           cmake -S . -B build `
