@@ -213,7 +213,7 @@ jobs:
   # ── Windows Vulkan (dynamic, works on NVIDIA/AMD/Intel with a Vulkan driver) ─
   build-windows-vulkan:
     if: ${{ !inputs.only || inputs.only == 'build-windows-vulkan' }}
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v6
         with:
