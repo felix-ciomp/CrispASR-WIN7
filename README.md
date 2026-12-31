@@ -29,8 +29,7 @@ endif()
         -> MapViewOfFile(hMapping, access, 0, 0, 0)
 ```
 ## 编译方法
-用github的的workflow编译完的程序始终有createfile2函数调用，在win7下会报错。
-如果 不放心下载二进制的程序 可以自行编译。下载w64devkit安装，代码里有需要连网更新的代码，还需要下载git命令行。
+如果不放心下载二进制的程序 可以自行编译。下载安装w64devkit（编译）、git（代码更新需要）。
 
 ```命令行
 git clone --recursive https://github.com/felixwang-cc/CrispASR-WIN7/
