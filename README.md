@@ -28,19 +28,11 @@ endif()
     3. MapViewOfFileFromApp(hMapping, access, 0, 0)
         -> MapViewOfFile(hMapping, access, 0, 0, 0)
 ```
-## 编译方法
-如果不放心下载二进制的程序 可以自行编译。下载安装w64devkit（编译）、git（代码更新需要）。
+## 编译提示
+如果不放心二进制代码可以自行修改编译。
+注意crispasr默认的workflow 用windows-latest进行编译，仍然会使用createfile2函数。
+需要将编译平台改为windows-2022。参考本项目的release-win7.yaml
 
-```命令行
-git clone --recursive https://github.com/felixwang-cc/CrispASR-WIN7/
-cd CrispASR-WIN7
-# if you already cloned without --recursive:
-#   git submodule update --init --recursive
-
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-```
-编译其它版本可以参考workflow中的命令。
 
 **One C++ binary, 154 backends — 73 of them TTS engines — plus multilingual text translation, zero Python dependencies.**
 
