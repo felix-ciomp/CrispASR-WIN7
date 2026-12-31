@@ -1,3 +1,105 @@
+### Nemotron Ultra V2 forced alignment — #813 (claimed 2026-12-30, Codex)
+
+- Source `04304624a79ff0e457d6d8c9dbec6b73e13fcb2a`; [request and reported comparison](https://github.com/CrispStrobe/CrispASR/issues/813).
+  Scope: plain-text forced alignment of supplied audio/transcript, including
+  explicitly segmented Japanese. Speaker-tagged alignment and the 30B LLM
+  are out of scope. Existing `nemotron` streaming FastConformer/RNN-T is a
+  different model. Use a distinct GGUF architecture and shared alignment
+  dispatch; do not identify a Nemotron aligner as Qwen by filename.
+- Upstream [V2 checkpoint](https://huggingface.co/17slever17/Nemotron-3.5-ForcedAligner-Ultra-V2)
+  pinned to `9c07ef0d53d33916f9ad57ce6765c9c20f4bf8e1`, OpenMDW-1.1.
+  Main weights 1,669,272,382 bytes; five weight files together 1,684,548,064
+  bytes (not measured runtime memory). Config: 128 mel features, 10 ms hop,
+  32-layer width-1280 RoPE Transformer at 80 ms, two-layer CTC timestamp
+  adapter at 40 ms, Start/End Local Heads, Dense Boundary and Adaptive
+  Fusion. Reference wheel 0.7.0; full plain-text hybrid is CUDA BF16 with
+  both local heads and interval repair. Other device/precision paths may
+  fall back; record actual active path.
+- Evidence: seven Japanese drama scenes, 24 min, 305 subtitle lines.
+  Within 250 ms of subtitle starts for measurable lines (2.5/8 s groups):
+  XLSR-ja Q4_K 65/59%, Qwen3 0.6B Q4_K 68/66%, Qwen Ultra base Q8_0
+  72/70%, full Nemotron BF16 Python 75/74%. Reporter discloses missing
+  Qwen head and uncertain 3/4-point lead. Exact common denominators,
+  paired endpoints, exclusions, segmentation and runtimes unavailable.
+  The 80/501 collapse warnings are heuristic flags, not proven failures.
+  Linked WhisperJAV discussion #537 was not independently retrieved.
+- Qwen Ultra local head already exists in v0.8.58
+  ([guide](docs/qwen3-ultra-local-head-port.md), [#579 update](https://github.com/CrispStrobe/CrispASR/issues/579#issuecomment-7908657622)).
+  F16 CPU + F32 head matches upstream on 22 English JFK words to
+  0.00460 ms (implementation difference, not acoustic accuracy). Japanese,
+  Q8_0 + head and GPU remain unqualified. No evidence that it removes
+  Nemotron's lead. Existing CJK character splitting differs from upstream
+  presegmented word lists; compare common subtitle units explicitly.
+- Implementation started on `cae8167d481a716913a4a0d4f1ab04f1c63b0dbc`.
+  [Groundwork and local test receipt](docs/validation/issue813-nemotron-aligner.md):
+  pinned artifact inventory, reference/CLI capture and common-denominator
+  paired scoring; shared native CTC word-span function for explicit label
+  sequences. Seven Python controls and standalone production-linked native
+  UBSan/optimized checks pass. No model or upstream wheel execution, full
+  build, GPU validation, native encoder, or refinement parity yet.
+- [Hosted inventory 52834783534](https://github.com/CrispStrobe/CrispASR/actions/runs/52834783534)
+  verified all pinned files, 893 main tensors, 35 start-head and 15 end-head
+  tensors, and the companion source symbol inventory. Added bounded activation
+  capture and an experimental lossless acoustic/local-head GGUF reference bundle
+  (not runnable). Original CPU inference/converter roundtrip hosted check is
+  completed ([run 52835490949](https://github.com/CrispStrobe/CrispASR/actions/runs/52835490949)):
+  582 tensors roundtrip checked, 22 English words, 11 finite activation arrays.
+  Pinned companion source audited from the subsequent artifact. Native log-mel,
+  normalization, feature stacking and coarse CTC word cuts implemented and
+  locally checked optimized/UBSan. [Real-stage probe 52837245974](https://github.com/CrispStrobe/CrispASR/actions/runs/52837245974)
+  passed: 54 finite activation arrays, frontend maximum absolute error < 0.00024,
+  exact coarse 35/35 token and 22/22 word paths with upstream scores. Durable
+  [JFK receipt](docs/validation/issue813-reference-jfk.json). A pinned FLEURS
+  Japanese development speech parity fixture is added; no reporter timing data.
+  Full V2 CUDA BF16,
+  native transformer and learned boundary refinement, dispatch and paired Japanese
+  remain open.
+- [ ] **NFA01 — Reference and matched benchmark.** Pin the wheel and
+  weights using upstream manifest; inventory/check component licensing and
+  source. Retain frontend, encoder, adapter, CTC scores/paths, boundaries
+  and heads/fusion fixtures against actual upstream; capture original and
+  full V2 separately. Implement paired scoring on fixed audio, transcript,
+  group boundaries, reference start/end, and line identity. Report common
+  and per-system coverage, failures, start/end MAE and tail, 250 ms hits,
+  per-scene paired differences, runtime and peak memory. Include Qwen
+  Ultra F16 +/- local head then Q8_0, original Qwen FA and XLSR-ja,
+  comparing full upstream Nemotron V2 separately. Reporter script/raw
+  examples are still needed to reproduce the seven-scene experiment.
+- **NFA02 follow-up claim (2026-12-30, Codex):** after the merged PR #820
+  frontend/coarse path, implement and qualify the unquantized native acoustic
+  transformer and CTC adapter against the pinned Original CPU English and
+  Japanese staged receipts. Do not register a usable full V2 backend before
+  refinement and CUDA evidence; no paid compute is authorized in this step.
+  Implementation in PR #821: native F32 encoder (32 blocks), GGUF CPU loader
+  and two-block timestamp adapter with split-half RoPE, transposed convolution,
+  residual CTC projection and window/core cropping. Model-free strict build,
+  optimized, UBSan and ASan/UBSan controls pass (LeakSanitizer unavailable in
+  the sandbox); the fixed-width synthetic path emits all 41 expected stages.
+  Hosted run 52846394116 passed all 41/41 native acoustic stages on each
+  of English and Japanese speech and exact native-logit coarse token/word
+  spans (35/35, 22/22 and 46/46, 14/14 respectively). All 516 CTC frame argmaxes
+  matched. Only formatting failed; applied the runner's exact diff.
+  Tokenizer IDs remain supplied by the reference capture, and NFA02 stays
+  open until exact native text processing and broader audio parity.
+- [ ] **NFA02 — Native base.** Strict pinned Safetensors-to-GGUF converter,
+  acoustic preprocessing + full-attention encoder, CTC timestamp adapter
+  and tokenizer/blank handling, monotonic CTC alignment of explicit units;
+  compare stages and endpoints with original upstream on short
+  English/Japanese clips, including repeats, silence, infeasible paths and
+  clipping. Fail explicitly on incomplete input; preserve original text
+  and offsets. No quantization until unquantized reference parity.
+- [ ] **NFA03 — Native refinement.** Port Start and End head features and
+  repair, then dense boundary, boundary-aware search and adaptive fusion;
+  retain independent component fixtures and compare full V2 on CUDA BF16
+  reference. Qualify CPU/device variants separately; do not inherit full
+  V2 scores for the partial port.
+- [ ] **NFA04 — Integrate and qualify.** Route by architecture in the
+  shared aligner, exercise CLI and C ABI/bindings with identical fixtures,
+  preserve Qwen and existing CTC dispatch, measure Japanese/English and
+  target devices, then evaluate Q8_0/Q4_K and license/notices before
+  registry publication. No claim of shipped model or speed/quality gain
+  without exact-source end-to-end results.
+
 ### Qwen3 isolated timestamp ties — #816 (local review ready, 2026-12-29)
 
 - Fixed isolated single zero spans in the shared Qwen wrapper; preserved
@@ -11,7 +113,8 @@
 
 ### Arabic reading integration and Crisp Tashkeel training (2026-12-28)
 
-- [Internal blank protection](docs/validation/arabic-prose-trial.md#internal-blank-protection) reduced the smallest classical development loss from 42 to 33 words. The pilot remains selected. Review a sample of blank disagreements against editorial conventions before further tuning. Keep the modern-only candidate private.
+- [Duplicate fatḥatan trial](docs/validation/arabic-prose-trial.md#duplicate-fathatan-training-trial) cut duplicate endings from 26 to 2 and recovered 13 exact classical words relative to the balanced control. The pilot still led on classical exact words.
+- [Classical word review](docs/validation/arabic-prose-trial.md#review-of-added-internal-marks) found 14 equivalent vocalizations of وَلَا and five duplicate tanwīn errors in 24 sampled losses. Track duplicate tanwīn separately from edition agreement in the next fit.
 - [Kaggle CPU follow-up](docs/validation/bayan-arabic-frontend-20261228.md#additional-nahw-prompts)
   found two exact word corrections and nine regressions across 123
   additional prompts. Keep the selector experimental. Require separate
