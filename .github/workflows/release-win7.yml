@@ -210,7 +210,63 @@ jobs:
           files: release/crispasr-windows-x86_64-cpu-legacy.zip
           fail_on_unmatched_files: true
 
-  
+  # ── Windows Vulkan (dynamic, works on NVIDIA/AMD/Intel with a Vulkan driver) ─
+  build-windows-vulkan:
+    if: ${{ !inputs.only || inputs.only == 'build-windows-vulkan' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          ref: ${{ inputs.tag || github.sha }}
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ver = & .\scripts\fetch-vulkan-sdk.ps1
+          Start-Process -FilePath .\vulkan_sdk.exe -ArgumentList "--accept-licenses","--default-answer","--confirm-command","install" -Wait
+          $sdk = "C:\VulkanSDK\$ver"
+          echo "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "tokens=*" %%i in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath') do set VSINSTALL=%%i
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_VULKAN=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON ^
+            -DGGML_CUDA=OFF ^
+            -DCRISPASR_OPUS_FETCH=ON
+          cmake --build build --target crispasr-cli crispasr-quantize -j %NUMBER_OF_PROCESSORS%
+
+      - name: Package (binary + DLLs)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-vulkan | Out-Null
+          Copy-Item build\bin\crispasr.exe          release\crispasr-windows-x86_64-vulkan\
+          Copy-Item build\bin\crispasr-quantize.exe release\crispasr-windows-x86_64-vulkan\
+          Get-ChildItem build\bin\*.dll | Where-Object { $_.Name -notlike 'Catch2*' } |
+            Copy-Item -Destination release\crispasr-windows-x86_64-vulkan\
+          Copy-Item LICENSE release\crispasr-windows-x86_64-vulkan\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-vulkan\
+          Compress-Archive -Path release\crispasr-windows-x86_64-vulkan -DestinationPath release\crispasr-windows-x86_64-vulkan.zip -CompressionLevel Optimal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crispasr-windows-x86_64-vulkan
+          path: release/crispasr-windows-x86_64-vulkan.zip
+
+      - name: Attach crispasr-windows-x86_64-vulkan.zip to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: release/crispasr-windows-x86_64-vulkan.zip
+          fail_on_unmatched_files: true
+          
   # ── Publish (safety net) ──────────────────────────────────────────────────────
   # Each build job now uploads its artifact directly to the release via
   # softprops/action-gh-release as soon as it finishes — binaries appear
@@ -221,7 +277,7 @@ jobs:
   # to transient permission issues). softprops won't clobber files that
   # already exist on the release.
   publish:
-    needs: [validate-version, build-windows-cpu, build-windows-cpu-legacy]
+    needs: [validate-version, build-windows-cpu, build-windows-cpu-legacy, build-windows-vulkan]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     steps:
