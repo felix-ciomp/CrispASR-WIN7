@@ -128,35 +128,35 @@ jobs:
 
       - name: Package
         run: |
-          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-cpu
-          Copy-Item build\bin\Release\crispasr.exe release\crispasr-windows-x86_64-cpu\
-          Copy-Item build\bin\Release\crispasr-quantize.exe release\crispasr-windows-x86_64-cpu\
+          New-Item -ItemType Directory -Force release\crispasr-win7-x86_64-cpu
+          Copy-Item build\bin\Release\crispasr.exe release\crispasr-win7-x86_64-cpu\
+          Copy-Item build\bin\Release\crispasr-quantize.exe release\crispasr-win7-x86_64-cpu\
           # #296: bundle the OpenBLAS runtime DLLs (and any transitive deps vcpkg
           # installed) next to the exe so the fast SGEMM path loads on any machine.
           Get-ChildItem "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\*.dll" -ErrorAction SilentlyContinue |
-            Copy-Item -Destination release\crispasr-windows-x86_64-cpu\
-          Copy-Item LICENSE release\crispasr-windows-x86_64-cpu\
-          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-cpu\
+            Copy-Item -Destination release\crispasr-win7-x86_64-cpu\
+          Copy-Item LICENSE release\crispasr-win7-x86_64-cpu\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-win7-x86_64-cpu\
           # #296: the vcpkg step is continue-on-error, so a failure there would
           # otherwise ship a silently-scalar binary on a green run — which is
           # exactly what the reporter is waiting on. Fail loudly instead.
-          if (-not (Test-Path release\crispasr-windows-x86_64-cpu\openblas.dll)) {
+          if (-not (Test-Path release\crispasr-win7-x86_64-cpu\openblas.dll)) {
             Write-Output "::error::openblas.dll missing from the Windows CPU package - the vcpkg install step failed and --separate would fall back to the scalar path (#296)"
             exit 1
           }
-          Compress-Archive -Path release\crispasr-windows-x86_64-cpu -DestinationPath release\crispasr-windows-x86_64-cpu.zip -CompressionLevel Optimal
+          Compress-Archive -Path release\crispasr-win7-x86_64-cpu -DestinationPath release\crispasr-win7-x86_64-cpu.zip -CompressionLevel Optimal
 
       - uses: actions/upload-artifact@v4
         with:
-          name: crispasr-windows-x86_64-cpu
-          path: release/crispasr-windows-x86_64-cpu.zip
+          name: crispasr-win7-x86_64-cpu
+          path: release/crispasr-win7-x86_64-cpu.zip
 
-      - name: Attach crispasr-windows-x86_64-cpu.zip to release
+      - name: Attach crispasr-win7-x86_64-cpu.zip to release
         if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: release/crispasr-windows-x86_64-cpu.zip
+          files: release/crispasr-win7-x86_64-cpu.zip
           fail_on_unmatched_files: true
 
   # ── Windows CPU legacy (generic x86-64/SSE2) ────────────────────────────────
@@ -190,24 +190,24 @@ jobs:
 
       - name: Package
         run: |
-          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-cpu-legacy
-          Copy-Item build\bin\Release\crispasr.exe release\crispasr-windows-x86_64-cpu-legacy\
-          Copy-Item build\bin\Release\crispasr-quantize.exe release\crispasr-windows-x86_64-cpu-legacy\
-          Copy-Item LICENSE release\crispasr-windows-x86_64-cpu-legacy\
-          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-cpu-legacy\
-          Compress-Archive -Path release\crispasr-windows-x86_64-cpu-legacy -DestinationPath release\crispasr-windows-x86_64-cpu-legacy.zip -CompressionLevel Optimal
+          New-Item -ItemType Directory -Force release\crispasr-win7-x86_64-cpu-legacy
+          Copy-Item build\bin\Release\crispasr.exe release\crispasr-win7-x86_64-cpu-legacy\
+          Copy-Item build\bin\Release\crispasr-quantize.exe release\crispasr-win7-x86_64-cpu-legacy\
+          Copy-Item LICENSE release\crispasr-win7-x86_64-cpu-legacy\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-win7-x86_64-cpu-legacy\
+          Compress-Archive -Path release\crispasr-win7-x86_64-cpu-legacy -DestinationPath release\crispasr-win7-x86_64-cpu-legacy.zip -CompressionLevel Optimal
 
       - uses: actions/upload-artifact@v4
         with:
-          name: crispasr-windows-x86_64-cpu-legacy
-          path: release/crispasr-windows-x86_64-cpu-legacy.zip
+          name: crispasr-win7-x86_64-cpu-legacy
+          path: release/crispasr-win7-x86_64-cpu-legacy.zip
 
-      - name: Attach crispasr-windows-x86_64-cpu-legacy.zip to release
+      - name: Attach crispasr-win7-x86_64-cpu-legacy.zip to release
         if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: release/crispasr-windows-x86_64-cpu-legacy.zip
+          files: release/crispasr-win7-x86_64-cpu-legacy.zip
           fail_on_unmatched_files: true
 
   # ── Windows Vulkan (dynamic, works on NVIDIA/AMD/Intel with a Vulkan driver) ─
@@ -245,26 +245,26 @@ jobs:
       - name: Package (binary + DLLs)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force release\crispasr-windows-x86_64-vulkan | Out-Null
-          Copy-Item build\bin\crispasr.exe          release\crispasr-windows-x86_64-vulkan\
-          Copy-Item build\bin\crispasr-quantize.exe release\crispasr-windows-x86_64-vulkan\
+          New-Item -ItemType Directory -Force release\crispasr-win7-x86_64-vulkan | Out-Null
+          Copy-Item build\bin\crispasr.exe          release\crispasr-win7-x86_64-vulkan\
+          Copy-Item build\bin\crispasr-quantize.exe release\crispasr-win7-x86_64-vulkan\
           Get-ChildItem build\bin\*.dll | Where-Object { $_.Name -notlike 'Catch2*' } |
-            Copy-Item -Destination release\crispasr-windows-x86_64-vulkan\
-          Copy-Item LICENSE release\crispasr-windows-x86_64-vulkan\
-          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-windows-x86_64-vulkan\
-          Compress-Archive -Path release\crispasr-windows-x86_64-vulkan -DestinationPath release\crispasr-windows-x86_64-vulkan.zip -CompressionLevel Optimal
+            Copy-Item -Destination release\crispasr-win7-x86_64-vulkan\
+          Copy-Item LICENSE release\crispasr-win7-x86_64-vulkan\
+          Copy-Item THIRD_PARTY_NOTICES.txt release\crispasr-win7-x86_64-vulkan\
+          Compress-Archive -Path release\crispasr-win7-x86_64-vulkan -DestinationPath release\crispasr-win7-x86_64-vulkan.zip -CompressionLevel Optimal
 
       - uses: actions/upload-artifact@v4
         with:
-          name: crispasr-windows-x86_64-vulkan
-          path: release/crispasr-windows-x86_64-vulkan.zip
+          name: crispasr-win7-x86_64-vulkan
+          path: release/crispasr-win7-x86_64-vulkan.zip
 
-      - name: Attach crispasr-windows-x86_64-vulkan.zip to release
+      - name: Attach crispasr-win7-x86_64-vulkan.zip to release
         if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: release/crispasr-windows-x86_64-vulkan.zip
+          files: release/crispasr-win7-x86_64-vulkan.zip
           fail_on_unmatched_files: true
           
   # ── Publish (safety net) ──────────────────────────────────────────────────────
