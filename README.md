@@ -1,6 +1,7 @@
 # CrispASR-Win7
 
-针对Win7系统应用需求进行若干修改。
+
+在CrispASR的基础上，针对Win7系统应用需求进行若干修改：
 1. 修改CMakelist.txt 增加_WIN32_WINNT定义。
 ```
 if (WIN32)
@@ -29,8 +30,7 @@ endif()
         -> MapViewOfFile(hMapping, access, 0, 0, 0)
 ```
 ## 编译提示
-如果不放心二进制代码可以自行修改编译。
-注意crispasr默认的workflow 用windows-latest进行编译，仍然会使用createfile2函数。
+注意crispasr的release.yaml 用windows-latest进行编译，仍然会使用createfile2函数。
 需要将编译平台改为windows-2022。参考本项目的release-win7.yaml
 
 
